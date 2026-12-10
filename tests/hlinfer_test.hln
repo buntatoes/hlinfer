@@ -1,0 +1,343 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+
+import "std/fs" as fs
+import "std/path" as path
+import "std/str" as str
+import "std/test" as test
+import "std/time" as time
+import "hltensor" as hlt
+import "hltensor/model" as hlm
+import "hltensor/plane" as hlp
+import "../src/hlinfer" as inf
+
+def cleanup_dir(p: String) -> Void
+  _ = fs.remove_all(p)
+end
+
+def next_rng(s: Ptr[U64]) -> U64
+  x = s.*
+  x ^= x << 13
+  x ^= x >> 7
+  x ^= x << 17
+  s.* = x
+  x
+end
+
+def push_bf16_tensor(
+    entries: Array[String],
+    chunks: Array[Slice[U8]],
+    off_acc: Ptr[Usize],
+    name: String,
+    rows: Usize,
+    cols: Usize,
+    rng: Ptr[U64],
+    gain: F64,
+    is_norm: Bool,
+    base_val: F32
+  ) -> Void
+  n_elems = rows * cols
+  n_bytes = n_elems * 2
+  raw = Heap.alloc_slice[U8](n_bytes)
+  f32_tmp = Heap.alloc_slice[F32](n_elems)
+  if is_norm
+    hlm.fill_scaled_norm_weights(f32_tmp, rng, base_val)
+  else
+    hlm.fill_scaled_proj_f32(f32_tmp, rows, cols, rng, gain)
+  end
+  hlp.f32_buffer_to_bf16(f32_tmp.ptr, n_elems, raw.ptr)
+  Heap.free_slice(f32_tmp)
+
+  s_off = off_acc.*
+  e_off = s_off + n_bytes
+  off_acc.* = e_off
+  chunks.push(raw)
+  shape_str = "[#{rows},#{cols}]"
+  if rows == 1 and gain == 0.0
+    shape_str = "[#{cols}]"
+  end
+  entries.push("\"#{name}\":{\"dtype\":\"BF16\",\"shape\":#{shape_str},\"data_offsets\":[#{s_off},#{e_off}]}")
+end
+
+def write_synthetic_checkpoint(dir_path: String, is_qwen3: Bool) -> Void
+  _ = fs.remove_all(dir_path)
+  test.assert(fs.mkdir_all(dir_path), "mkdir synthetic dir")
+
+  dim: Usize = 256
+  hidden: Usize = 512
+  n_layers: Usize = 2
+  n_heads: Usize = 4
+  n_kv: Usize = 2
+  hd: Usize = 64
+  kv_dim = n_kv * hd
+  vocab: Usize = 256
+
+  cfg_json = "{\"model_type\":\"llama\",\"hidden_size\":256,\"intermediate_size\":512,\"num_hidden_layers\":2,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"max_position_embeddings\":1024,\"vocab_size\":256,\"rope_theta\":500000,\"rms_norm_eps\":0.000001,\"tie_word_embeddings\":true,\"eos_token_id\":[254,255]}"
+  if is_qwen3
+    cfg_json = "{\"model_type\":\"qwen3\",\"hidden_size\":256,\"intermediate_size\":512,\"num_hidden_layers\":2,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":64,\"max_position_embeddings\":1024,\"vocab_size\":256,\"rope_theta\":1000000,\"rms_norm_eps\":0.000001,\"tie_word_embeddings\":true,\"eos_token_id\":[254,255]}"
+  end
+  test.assert(fs.write_file(path.join(dir_path, "config.json"), cfg_json), "write config.json")
+
+  vpairs = Array[String].new()
+  for tid in 0..254
+    if tid < 26
+      b: U8 = 'a' + tid.to_u8
+      vpairs.push("\"#{[b].as_slice.to_string}\":#{tid}")
+    elsif tid < 52
+      b: U8 = 'A' + (tid - 26).to_u8
+      vpairs.push("\"#{[b].as_slice.to_string}\":#{tid}")
+    else
+      vpairs.push("\"tok_#{tid}\":#{tid}")
+    end
+  end
+  vpairs[60] = "\"\\u0120\":60"
+  tok_json = "{\"model\":{\"type\":\"BPE\",\"vocab\":{#{str.join(vpairs, ",")}},\"merges\":[]},\"added_tokens\":[{\"id\":254,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":255,\"content\":\"<|im_end|>\",\"special\":true}],\"pre_tokenizer\":{\"type\":\"ByteLevel\"}}"
+  test.assert(fs.write_file(path.join(dir_path, "tokenizer.json"), tok_json), "write tokenizer.json")
+
+  entries = Array[String].new()
+  chunks = Array[Slice[U8]].new()
+  off_acc: Usize = 0
+  rng: U64 = 0x243F6A8885A308D3.to_u64
+
+  push_bf16_tensor(entries, chunks, &off_acc, "model.embed_tokens.weight", vocab, dim, &rng, 0.5, false, 0.0.to_f32)
+  for li in 0..n_layers
+    p = "model.layers.#{li}"
+    push_bf16_tensor(entries, chunks, &off_acc, "#{p}.input_layernorm.weight", 1, dim, &rng, 0.0, true, 1.0.to_f32)
+    push_bf16_tensor(entries, chunks, &off_acc, "#{p}.post_attention_layernorm.weight", 1, dim, &rng, 0.0, true, 1.0.to_f32)
+    push_bf16_tensor(entries, chunks, &off_acc, "#{p}.self_attn.q_proj.weight", dim, dim, &rng, 1.0, false, 0.0.to_f32)
+    push_bf16_tensor(entries, chunks, &off_acc, "#{p}.self_attn.k_proj.weight", kv_dim, dim, &rng, 1.0, false, 0.0.to_f32)
+    push_bf16_tensor(entries, chunks, &off_acc, "#{p}.self_attn.v_proj.weight", kv_dim, dim, &rng, 1.0, false, 0.0.to_f32)
+    push_bf16_tensor(entries, chunks, &off_acc, "#{p}.self_attn.o_proj.weight", dim, dim, &rng, 1.0, false, 0.0.to_f32)
+    if is_qwen3
+      push_bf16_tensor(entries, chunks, &off_acc, "#{p}.self_attn.q_norm.weight", 1, hd, &rng, 0.0, true, 1.1.to_f32)
+      push_bf16_tensor(entries, chunks, &off_acc, "#{p}.self_attn.k_norm.weight", 1, hd, &rng, 0.0, true, 0.9.to_f32)
+    end
+    push_bf16_tensor(entries, chunks, &off_acc, "#{p}.mlp.gate_proj.weight", hidden, dim, &rng, 1.0, false, 0.0.to_f32)
+    push_bf16_tensor(entries, chunks, &off_acc, "#{p}.mlp.up_proj.weight", hidden, dim, &rng, 1.0, false, 0.0.to_f32)
+    push_bf16_tensor(entries, chunks, &off_acc, "#{p}.mlp.down_proj.weight", dim, hidden, &rng, 1.0, false, 0.0.to_f32)
+  end
+  push_bf16_tensor(entries, chunks, &off_acc, "model.norm.weight", 1, dim, &rng, 0.0, true, 1.0.to_f32)
+
+  hdr_json = "{#{str.join(entries, ",")}}"
+  st_path = path.join(dir_path, "model.safetensors")
+  match fs.open_create(st_path)
+  when .err(e)
+    test.fail("open_create model.safetensors: #{e}")
+  when .ok(sf)
+    lb = Heap.alloc_slice[U8](8)
+    hlp.write_u64_le(lb.ptr, 0, hdr_json.len.to_u64)
+    _ = sf.write_all(lb)
+    _ = sf.write_str(hdr_json)
+    Heap.free_slice(lb)
+    for ch in chunks
+      _ = sf.write_all(ch)
+    end
+    _ = sf.close()
+  end
+  for ch in chunks
+    Heap.free_slice(ch)
+  end
+end
+
+def test_aliases_quant_and_slugs() -> Void
+  test.assert(inf.resolve_hf_repo("qwen3:1.7b") == "Qwen/Qwen3-1.7B", "qwen3:1.7b alias")
+  test.assert(inf.resolve_hf_repo("  QWEN3:0.6B  ") == "Qwen/Qwen3-0.6B", "alias case/trim")
+  test.assert(inf.resolve_hf_repo("owner/custom-model") == "owner/custom-model", "passthrough repo")
+  test.assert(inf.repo_cache_slug("Qwen/Qwen3-1.7B") == "Qwen--Qwen3-1.7B", "cache slug")
+  test.assert(inf.fmt_f2(0.0) == "0.00", "fmt_f2 zero")
+  test.assert(inf.fmt_f2(-3.146) == "-3.15", "fmt_f2 neg round")
+
+  match inf.parse_quant_mode("q4")
+  when .ok(v)
+    test.assert(v == inf.quant_q4k_rep, "q4 mode")
+  when .err(e)
+    test.fail("parse_quant_mode q4: #{e}")
+  end
+  match inf.parse_quant_mode("Q8_0")
+  when .ok(v)
+    test.assert(v == inf.quant_q8, "q8_0 mode")
+  when .err(e)
+    test.fail("parse_quant_mode q8_0: #{e}")
+  end
+  match inf.parse_quant_mode("fp32")
+  when .ok(v)
+    test.assert(v == inf.quant_f32, "fp32 mode")
+  when .err(e)
+    test.fail("parse_quant_mode fp32: #{e}")
+  end
+  match inf.parse_quant_mode("int2")
+  when .ok(_)
+    test.fail("invalid quant mode must err")
+  when .err(_)
+  end
+end
+
+def test_mmap_readonly_and_safetensors_header() -> Void
+  dir_path = path.join(fs.temp_dir(), "hlinfer_mmap_hdr_test")
+  _ = fs.remove_all(dir_path)
+  test.assert(fs.mkdir_all(dir_path), "mkdir mmap test")
+  defer cleanup_dir(dir_path)
+
+  st_path = path.join(dir_path, "sample.safetensors")
+  hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}"
+  raw = Heap.alloc_slice[U8](8 + hdr.len + 8)
+  defer Heap.free_slice(raw)
+  hlp.write_u64_le(raw.ptr, 0, hdr.len.to_u64)
+  for i in 0..hdr.len
+    raw[8 + i] = hdr[i]
+  end
+  test.assert(fs.write_bytes(st_path, raw), "write synthetic safetensors")
+
+  match inf.mmap_safetensors_header(st_path)
+  when .err(e)
+    test.fail("mmap_safetensors_header: #{e}")
+  when .ok(got)
+    test.assert(got == hdr, "mmap header JSON roundtrip")
+  end
+
+  bad_path = path.join(dir_path, "bad.safetensors")
+  test.assert(fs.write_file(bad_path, "tiny"), "write tiny file")
+  match inf.mmap_safetensors_header(bad_path)
+  when .ok(_)
+    test.fail("tiny safetensors must fail")
+  when .err(_)
+  end
+end
+
+def test_qwen3_qknorm_hlmap_and_parity() -> Void
+  dir_path = path.join(fs.temp_dir(), "hlinfer_qwen3_q4_test")
+  write_synthetic_checkpoint(dir_path, true)
+  defer cleanup_dir(dir_path)
+
+  t0 = time.monotonic_ns()
+  m_cold = match inf.load_model(dir_path, inf.quant_q4k_rep, 2, 64, false, true)
+  when .err(e)
+    test.fail("cold load qwen3: #{e}")
+    return
+  when .ok(v)
+    v
+  end
+  cold_ms = (time.monotonic_ns() - t0).to_f64 / 1000000.0
+  defer m_cold.free_mem()
+
+  test.assert(m_cold.has_qk_norm, "detected qwen3 q_norm/k_norm tensors")
+  test.assert(m_cold.mapped == nil, "cold load uses heap tensors")
+  map_path = path.join(dir_path, "model.q4_k.hlmap")
+  test.assert(fs.exists(map_path), "created .hlmap binary cache")
+
+  t1 = time.monotonic_ns()
+  m_warm = match inf.load_model(dir_path, inf.quant_q4k_rep, 2, 64, false, true)
+  when .err(e)
+    test.fail("warm hlmap load qwen3: #{e}")
+    return
+  when .ok(v)
+    v
+  end
+  warm_ms = (time.monotonic_ns() - t1).to_f64 / 1000000.0
+  defer m_warm.free_mem()
+
+  test.assert(m_warm.has_qk_norm, "warm hlmap preserves q_norm/k_norm flag")
+  test.assert(m_warm.mapped != nil, "warm load uses zero-copy mmap")
+  test.assert(warm_ms < 500.0, "warm .hlmap open completed in #{warm_ms} ms (< 500 ms)")
+
+  s1 = hlt.new_transformer_session(m_warm.weights, 1)
+  defer s1.free_mem()
+  s2 = hlt.new_transformer_session(m_cold.weights, 2)
+  defer s2.free_mem()
+
+  turn = inf.build_chat_turn(m_warm, "You help.", "abc def", true, true)
+  test.assert(str.contains(turn, "/no_think"), "qwen3 no_think prompt suffix")
+  pids = m_warm.tokenizer.encode(turn, false)
+  test.assert(pids.len > 0, "encoded chat turn")
+
+  greedy = hlt.new_sampler_config(0.0, 40, 0.9, 0.0, 1.0, 16, 1)
+  g1 = match inf.generate_stream(m_warm, s1, 1, pids, 4, greedy, fn(_p: String) -> Bool do true end)
+  when .err(e)
+    test.fail("1T nogc generate: #{e}")
+    return
+  when .ok(r)
+    r
+  end
+  g2 = match inf.generate_stream(m_cold, s2, 2, pids, 4, greedy, fn(_p: String) -> Bool do true end)
+  when .err(e)
+    test.fail("2T qk_norm generate: #{e}")
+    return
+  when .ok(r)
+    r
+  end
+
+  pm = hlt.compare_f32_tensors(s1.logits.ptr, s2.logits.ptr, 256)
+  test.assert(pm.cosine_sim > 0.9999, "1T nogc mmap vs 2T cold qk_norm parity (cos=#{pm.cosine_sim}, cold=#{cold_ms}ms, warm=#{warm_ms}ms)")
+  test.assert(g1.token_ids.len == g2.token_ids.len, "matching token count")
+  for i in 0..g1.token_ids.len
+    test.assert(g1.token_ids[i] == g2.token_ids[i], "matching greedy token #{i}")
+  end
+
+  # Verify corrupt .hlmap fails cleanly without crash and auto-recovers via cold load
+  test.assert(fs.write_file(map_path, "HLMAP001truncated"), "corrupt hlmap")
+  m_rec = match inf.load_model(dir_path, inf.quant_q4k_rep, 2, 64, false, true)
+  when .err(e)
+    test.fail("recovery from corrupt hlmap failed: #{e}")
+    return
+  when .ok(v)
+    v
+  end
+  defer m_rec.free_mem()
+  test.assert(m_rec.has_qk_norm, "recovered qwen3 model after corrupt hlmap")
+end
+
+def test_llama_no_qknorm_parity_and_mmap() -> Void
+  dir_path = path.join(fs.temp_dir(), "hlinfer_llama_q8_test")
+  write_synthetic_checkpoint(dir_path, false)
+  defer cleanup_dir(dir_path)
+
+  m_cold = match inf.load_model(dir_path, inf.quant_q8k_rep, 2, 64, false, true)
+  when .err(e)
+    test.fail("cold load llama: #{e}")
+    return
+  when .ok(v)
+    v
+  end
+  defer m_cold.free_mem()
+  test.assert(!m_cold.has_qk_norm, "llama has no q_norm/k_norm")
+  test.assert(fs.exists(path.join(dir_path, "model.q8_k.hlmap")), "created q8_k.hlmap cache")
+
+  m_warm = match inf.load_model(dir_path, inf.quant_q8k_rep, 1, 64, false, true)
+  when .err(e)
+    test.fail("warm load llama: #{e}")
+    return
+  when .ok(v)
+    v
+  end
+  defer m_warm.free_mem()
+  test.assert(m_warm.mapped != nil, "llama warm load uses mmap")
+
+  s1 = hlt.new_transformer_session(m_warm.weights, 1)
+  defer s1.free_mem()
+  s2 = hlt.new_transformer_session(m_cold.weights, 2)
+  defer s2.free_mem()
+  pids = m_warm.tokenizer.encode("abc def", false)
+  greedy = hlt.new_sampler_config(0.0, 40, 0.9, 0.0, 1.0, 16, 1)
+  _ = inf.generate_stream(m_warm, s1, 1, pids, 4, greedy, fn(_p: String) -> Bool do true end)
+  _ = inf.generate_stream(m_cold, s2, 2, pids, 4, greedy, fn(_p: String) -> Bool do true end)
+  pm = hlt.compare_f32_tensors(s1.logits.ptr, s2.logits.ptr, 256)
+  test.assert(pm.cosine_sim > 0.9999, "llama 1T nogc vs 2T step_token parity (cos=#{pm.cosine_sim})")
+
+  m_f32 = match inf.load_model(dir_path, inf.quant_f32, 2, 64, false, false)
+  when .err(e)
+    test.fail("load f32 llama: #{e}")
+    return
+  when .ok(v)
+    v
+  end
+  m_f32.free_mem()
+  m_f32.free_mem()
+end
+
+def test_cli_entrypoints() -> Void
+  test.assert(inf.cli_main(["hlinfer", "--help"]) == 0, "cli --help")
+  test.assert(inf.cli_main(["hlinfer", "--version"]) == 0, "cli --version")
+  test.assert(inf.cli_main(["hlinfer", "list"]) == 0, "cli list")
+  test.assert(inf.cli_main(["hlinfer", "bench", "-T", "2"]) == 0, "cli bench")
+  test.assert(inf.cli_main(["hlinfer", "run", "/nonexistent/model/dir", "--no-think"]) != 0, "cli nonexistent errs cleanly")
+end

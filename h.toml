@@ -1,0 +1,9 @@
+[package]
+name = "hlinfer"
+version = "0.1.0"
+license = "MIT"
+entry = "src/hlinfer.hln"
+opt = 3
+
+[dependencies]
+hltensor = { github = "buntatoes/hllibs", tag = "v0.2.0", subdir = "hltensor" }

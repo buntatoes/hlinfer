@@ -1,0 +1,1038 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 buntatoes
+# hlinfer — Single-file local LLM runner, Hugging Face puller, and H inference engine.
+
+import "std/args" as args
+import "std/cpu" as cpu
+import "std/env" as env
+import "std/fs" as fs
+import "std/http" as http
+import "std/io" as io
+import "std/map" as map
+import "std/math" as math
+import "std/path" as path
+import "std/result" as result
+import "std/str" as str
+import "std/time" as time
+import "std/tls" as tls
+import "std/url" as url
+import "hltensor" as hlt
+import "hltensor/model" as hlm
+import "hltensor/plane" as hlp
+import "hltensor/quant" as hlq
+import "hltensor/safetensors" as hls
+import "hltensor/sample" as hlsamp
+import "hltensor/tokenizer" as hltok
+import "hltensor/weights" as hlw
+
+const version: String = "0.1.0"
+const quant_f32: I32 = hlt.gemv_mode_f32
+const quant_q8: I32 = hlt.gemv_mode_q8
+const quant_q4: I32 = hlt.gemv_mode_q4
+const quant_q8k_rep: I32 = hlt.gemv_mode_q8k_rep
+const quant_q4k_rep: I32 = hlt.gemv_mode_q4k_rep
+
+extern "C" def c_strtod(s: Ptr[U8], endp: Ptr[Void]?) -> F64 = "strtod"
+@[cfg(not(windows))]
+extern "C" def c_mmap(addr: Usize, len: Usize, prot: I32, flags: I32, fd: I32, off: I64) -> Usize = "mmap"
+@[cfg(not(windows))]
+extern "C" def c_munmap(addr: Ptr[U8], len: Usize) -> I32 = "munmap"
+
+struct ModelAlias
+  alias: String
+  repo: String
+end
+
+def builtin_aliases() -> Array[ModelAlias]
+  [
+    ModelAlias { alias: "qwen3:0.6b", repo: "Qwen/Qwen3-0.6B" },
+    ModelAlias { alias: "qwen3:1.7b", repo: "Qwen/Qwen3-1.7B" },
+    ModelAlias { alias: "qwen3:4b", repo: "Qwen/Qwen3-4B" },
+    ModelAlias { alias: "qwen2.5-coder:0.5b", repo: "Qwen/Qwen2.5-Coder-0.5B-Instruct" },
+    ModelAlias { alias: "qwen2.5-coder:1.5b", repo: "Qwen/Qwen2.5-Coder-1.5B-Instruct" },
+    ModelAlias { alias: "qwen2.5-coder:3b", repo: "Qwen/Qwen2.5-Coder-3B-Instruct" },
+    ModelAlias { alias: "smollm2:135m", repo: "HuggingFaceTB/SmolLM2-135M-Instruct" },
+    ModelAlias { alias: "smollm2:360m", repo: "HuggingFaceTB/SmolLM2-360M-Instruct" },
+    ModelAlias { alias: "smollm2:1.7b", repo: "HuggingFaceTB/SmolLM2-1.7B-Instruct" },
+    ModelAlias { alias: "llama3.2:1b", repo: "meta-llama/Llama-3.2-1B-Instruct" },
+    ModelAlias { alias: "llama3.2:3b", repo: "meta-llama/Llama-3.2-3B-Instruct" }
+  ]
+end
+
+def resolve_hf_repo(spec: String) -> String
+  low = str.to_lower(str.trim(spec))
+  for al in builtin_aliases()
+    if al.alias == low
+      return al.repo
+    end
+  end
+  str.trim(spec)
+end
+
+def ansi(no_color: Bool, code: String) -> String
+  if no_color
+    return ""
+  end
+  "#{[27.to_u8].as_slice.to_string}[#{code}m"
+end
+
+def zero_hdr64(hdr: Slice[U8]) -> Void
+  for i in 0..64
+    hdr[i] = 0
+  end
+end
+
+def eputs(msg: String) -> Void
+  _ = fs.stderr_file().write_str("#{msg}\n")
+end
+
+def fmt_f2(v: F64) -> String
+  sc = (v.abs() * 100.0 + 0.5).to_i64
+  p0 = ""
+  if (sc % 100) < 10
+    p0 = "0"
+  end
+  sg = ""
+  if v < 0.0
+    sg = "-"
+  end
+  "#{sg}#{sc / 100}.#{p0}#{sc % 100}"
+end
+
+def default_threads() -> I32
+  math.clamp_i64(cpu.logical_count().to_i64, 1, 32).to_i32
+end
+
+def parse_quant_mode(raw: String) -> Result[I32, String]
+  s = str.to_lower(str.trim(raw))
+  if s == "q4" or s == "q4k" or s == "q4_k" or s == "q4_k_rep"
+    return Result[I32, String].ok(quant_q4k_rep)
+  elsif s == "q8" or s == "q8k" or s == "q8_k" or s == "q8_k_rep"
+    return Result[I32, String].ok(quant_q8k_rep)
+  elsif s == "q4_0"
+    return Result[I32, String].ok(quant_q4)
+  elsif s == "q8_0"
+    return Result[I32, String].ok(quant_q8)
+  elsif s == "f32" or s == "fp32"
+    return Result[I32, String].ok(quant_f32)
+  end
+  Result[I32, String].err("unknown quant '#{raw}' (q4, q8, q4_0, q8_0, f32)")
+end
+
+def quant_mode_name(mode: I32) -> String
+  if mode == quant_f32
+    return "FP32"
+  elsif mode == quant_q8
+    return "Q8_0"
+  elsif mode == quant_q4
+    return "Q4_0"
+  elsif mode == quant_q8k_rep
+    return "Q8_K"
+  end
+  "Q4_K"
+end
+
+# --- Zero-Copy Read-Only Memory Mapping (mmap) ---
+
+@[repr(C)]
+struct RawSpan
+  ptr: Ptr[Void]
+  len: Usize
+end
+
+struct MmapRegion
+  ptr: Ptr[U8]
+  len: Usize
+
+  @[cfg(not(windows))]
+  @[nogc]
+  mut def close() -> Void
+    if @len > 0
+      _ = c_munmap(@ptr, @len)
+      @len = 0
+    end
+  end
+
+  @[cfg(windows)]
+  @[nogc]
+  mut def close() -> Void
+    if @len > 0
+      Heap.free(@ptr)
+      @len = 0
+    end
+  end
+end
+
+@[cfg(not(windows))]
+def mmap_readonly(file_path: String) -> Result[MmapRegion, String]
+  f = fs.open_read(file_path)?
+  defer f.close()
+  sz = f.size()?
+  if sz <= 0
+    return Result[MmapRegion, String].err("empty file '#{file_path}'")
+  end
+  addr = c_mmap(0, sz.to_usize, 1, 2, f.raw_handle().to_i32, 0)
+  if addr == 0 or addr == bitcast[Usize]((-1).to_isize)
+    return Result[MmapRegion, String].err("mmap failed for '#{file_path}'")
+  end
+  Result[MmapRegion, String].ok(MmapRegion { ptr: bitcast[Ptr[U8]](addr), len: sz.to_usize })
+end
+
+@[cfg(windows)]
+def mmap_readonly(file_path: String) -> Result[MmapRegion, String]
+  raw = fs.read_bytes(file_path)?
+  if raw.len == 0
+    return Result[MmapRegion, String].err("empty file '#{file_path}'")
+  end
+  b = Heap.alloc_slice[U8](raw.len)
+  for i in 0..raw.len
+    b[i] = raw[i]
+  end
+  Result[MmapRegion, String].ok(MmapRegion { ptr: b.ptr, len: b.len })
+end
+
+def mmap_safetensors_header(file_path: String) -> Result[String, String]
+  reg = mmap_readonly(file_path)?
+  defer reg.close()
+  if reg.len < 8
+    return Result[String, String].err("safetensors file too small")
+  end
+  hlen = hlp.read_u64_le(reg.ptr, 0)
+  if hlen == 0 or hlen > 104857600.to_u64 or 8 + hlen.to_usize > reg.len
+    return Result[String, String].err("invalid safetensors header")
+  end
+  Result[String, String].ok(String.from_bytes(&reg.ptr[8], hlen.to_usize))
+end
+
+# --- @[nogc] Transformer Forward Pass with Lexical with_arena Scratch ---
+
+struct QkNormLayer
+  q_norm: Slice[F32]
+  k_norm: Slice[F32]
+end
+
+@[nogc]
+def apply_head_rmsnorm(vec: Ptr[F32], w: Ptr[F32], n_heads: Usize, hd: Usize, eps: F32) -> Void
+  for h in 0..n_heads
+    hlm.rmsnorm(&vec[h * hd], w, &vec[h * hd], hd, eps)
+  end
+end
+
+@[nogc]
+def gemv_nogc(ls: hlm.LinearStorage, fallback: I32, x: Ptr[F32], qx: Ptr[U8], y: Ptr[F32]) -> Void
+  mode = fallback
+  if ls.eff_mode >= 0
+    mode = ls.eff_mode
+  end
+  if mode == quant_q8 or mode == quant_q4
+    _ = hlt.quantize_q8(x, ls.cols, qx)
+  elsif mode != quant_f32
+    _ = hlt.quantize_q8_k(x, ls.cols, qx)
+  end
+  hlq.gemv_exec_range(mode, ls.f32_data.ptr, ls.q_data.ptr, x, qx, y, 0, ls.rows, ls.cols)
+end
+
+@[nogc]
+def apply_attn_post(q: Ptr[F32], kp: Ptr[F32], vp: Ptr[F32], lw: hlm.TransformerLayerWeights, qk: QkNormLayer, cfg: hlm.TransformerConfig, hd: Usize, q_dim: Usize, kv_dim: Usize, pos: Usize, eps: F32) -> Void
+  if lw.bq.len == q_dim
+    hlm.vec_add_inplace(q, lw.bq.ptr, q_dim)
+  end
+  if lw.bk.len == kv_dim
+    hlm.vec_add_inplace(kp, lw.bk.ptr, kv_dim)
+  end
+  if lw.bv.len == kv_dim
+    hlm.vec_add_inplace(vp, lw.bv.ptr, kv_dim)
+  end
+  if qk.q_norm.len == hd
+    apply_head_rmsnorm(q, qk.q_norm.ptr, cfg.n_heads, hd, eps)
+  end
+  if qk.k_norm.len == hd
+    apply_head_rmsnorm(kp, qk.k_norm.ptr, cfg.n_kv_heads, hd, eps)
+  end
+  if cfg.rope_neox
+    hlm.apply_rope_neox(q, kp, cfg.n_heads, cfg.n_kv_heads, hd, pos, cfg.rope_theta)
+  else
+    hlm.apply_rope(q, kp, cfg.n_heads, cfg.n_kv_heads, hd, pos, cfg.rope_theta)
+  end
+end
+
+@[nogc]
+def forward_token_nogc(w: hlw.TransformerWeights, qkn: Slice[QkNormLayer], tok_id: Usize, pos: Usize, k_cache: Ptr[F32], v_cache: Ptr[F32], logits: Ptr[F32]) -> Bool
+  cfg = w.meta.cfg
+  if pos >= cfg.max_seq
+    return false
+  end
+  dim = cfg.dim
+  hd = cfg.explicit_head_dim
+  if hd == 0
+    hd = dim / cfg.n_heads
+  end
+  q_dim = cfg.n_heads * hd
+  kv_dim = cfg.n_kv_heads * hd
+  xb_len = math.max_i64(dim.to_i64, q_dim.to_i64).to_usize
+  qx_bytes = ((math.max_i64(xb_len.to_i64, cfg.hidden_dim.to_i64).to_usize + 255) / 32) * 36 + 260
+
+  with_arena((dim * 2 + xb_len + cfg.hidden_dim * 2 + q_dim + pos + 1) * 4 + qx_bytes + 512) do |scratch|
+    x = scratch.alloc_slice[F32](dim)
+    xb = scratch.alloc_slice[F32](xb_len)
+    xb2 = scratch.alloc_slice[F32](dim)
+    hb = scratch.alloc_slice[F32](cfg.hidden_dim)
+    hb2 = scratch.alloc_slice[F32](cfg.hidden_dim)
+    q = scratch.alloc_slice[F32](q_dim)
+    scores = scratch.alloc_slice[F32](pos + 1)
+    qx = scratch.alloc_slice[U8](qx_bytes)
+
+    hlm.copy_f32(x.ptr, &w.embed_tokens.ptr[tok_id * dim], dim)
+    eps = cfg.rms_norm_eps.to_f32
+    layer_kv = cfg.max_seq * kv_dim
+    for l in 0..w.layers.len
+      lw = w.layers[l]
+      kp = &k_cache[l * layer_kv + pos * kv_dim]
+      vp = &v_cache[l * layer_kv + pos * kv_dim]
+      hlm.rmsnorm(x.ptr, lw.attn_norm.ptr, xb.ptr, dim, eps)
+      gemv_nogc(lw.wq, w.quant_mode, xb.ptr, qx.ptr, q.ptr)
+      gemv_nogc(lw.wk, w.quant_mode, xb.ptr, qx.ptr, kp)
+      gemv_nogc(lw.wv, w.quant_mode, xb.ptr, qx.ptr, vp)
+      apply_attn_post(q.ptr, kp, vp, lw, qkn[l], cfg, hd, q_dim, kv_dim, pos, eps)
+      hlm.gqa_attention_decode(q.ptr, &k_cache[l * layer_kv], &v_cache[l * layer_kv], xb.ptr, cfg.n_heads, cfg.n_kv_heads, hd, pos + 1, scores.ptr)
+      gemv_nogc(lw.wo, w.quant_mode, xb.ptr, qx.ptr, xb2.ptr)
+      hlm.vec_add_inplace(x.ptr, xb2.ptr, dim)
+      hlm.rmsnorm(x.ptr, lw.ffn_norm.ptr, xb.ptr, dim, eps)
+      gemv_nogc(lw.w1, w.quant_mode, xb.ptr, qx.ptr, hb.ptr)
+      gemv_nogc(lw.w3, w.quant_mode, xb.ptr, qx.ptr, hb2.ptr)
+      hlm.swiglu_inplace(hb.ptr, hb2.ptr, cfg.hidden_dim)
+      gemv_nogc(lw.w2, w.quant_mode, hb.ptr, qx.ptr, xb2.ptr)
+      hlm.vec_add_inplace(x.ptr, xb2.ptr, dim)
+    end
+    hlm.rmsnorm(x.ptr, w.out_norm.ptr, xb.ptr, dim, eps)
+    gemv_nogc(w.lm_head, w.quant_mode, xb.ptr, qx.ptr, logits)
+  end
+  true
+end
+
+# --- Zero-Copy .hlmap Cache (Sub-500ms Warm Open) & Dispatch ---
+
+class InferModel
+  weights: hlw.TransformerWeights
+  tokenizer: hltok.BpeTokenizer
+  qk_norms: Slice[QkNormLayer]
+  has_qk_norm: Bool
+  mapped: MmapRegion?
+  model_dir: String
+  freed: Bool
+
+  def initialize(@weights: hlw.TransformerWeights, @tokenizer: hltok.BpeTokenizer, @qk_norms: Slice[QkNormLayer], @has_qk_norm: Bool, @mapped: MmapRegion?, @model_dir: String)
+    @freed = false
+  end
+
+  def free_mem() -> Void
+    if @freed
+      return
+    end
+    @freed = true
+    reg = @mapped
+    if reg != nil
+      Heap.free_slice(@qk_norms)
+      mr = MmapRegion { ptr: reg.ptr, len: reg.len }
+      mr.close()
+      return
+    end
+    for q in @qk_norms
+      if q.q_norm.len > 0
+        Heap.free_slice(q.q_norm)
+      end
+      if q.k_norm.len > 0
+        Heap.free_slice(q.k_norm)
+      end
+    end
+    Heap.free_slice(@qk_norms)
+    @weights.free_mem()
+  end
+end
+
+def shard_fingerprint(model_path: String) -> U64
+  fp: U64 = 0
+  match hls.resolve_safetensors_shards(model_path)
+  when .ok(shards)
+    for sh in shards
+      sz = fs.file_size(sh) ?? 0
+      if sz > 0
+        fp = (fp * 1315423911.to_u64) ^ sz.to_u64
+      end
+    end
+  when .err(_)
+  end
+  fp
+end
+
+def write_pad64(f: fs.File, hdr: Slice[U8], raw_ptr: Ptr[Void], n: Usize) -> Bool
+  zero_hdr64(hdr)
+  hlp.write_u64_le(hdr.ptr, 0, n.to_u64)
+  if !result.is_ok(f.write_all(hdr))
+    return false
+  end
+  pad = ((n + 63) & ~(63.to_usize)) - n
+  n == 0 or (result.is_ok(f.write_all(bitcast[Slice[U8]](RawSpan { ptr: raw_ptr, len: n }))) and (pad == 0 or result.is_ok(f.write_all(hdr.slice(0, pad)))))
+end
+
+def write_lin(f: fs.File, hdr: Slice[U8], ls: hlm.LinearStorage) -> Bool
+  zero_hdr64(hdr)
+  hlp.write_u64_le(hdr.ptr, 0, ls.rows.to_u64)
+  hlp.write_u64_le(hdr.ptr, 8, ls.cols.to_u64)
+  hlp.write_u64_le(hdr.ptr, 16, ls.eff_mode.to_i64.to_u64)
+  result.is_ok(f.write_all(hdr)) and write_pad64(f, hdr, ls.f32_data.ptr.as_ptr[Void](), ls.f32_data.len * 4) and write_pad64(f, hdr, ls.q_data.ptr.as_ptr[Void](), ls.q_data.len)
+end
+
+def save_hlmap(cache_path: String, m: InferModel, fp: U64) -> Bool
+  tmp = "#{cache_path}.part"
+  f = match fs.open_create(tmp)
+  when .err(_)
+    return false
+  when .ok(fd)
+    fd
+  end
+  hdr = Heap.alloc_slice[U8](64)
+  defer Heap.free_slice(hdr)
+  zero_hdr64(hdr)
+  for mi in 0..8
+    hdr[mi] = "HLMAP001"[mi]
+  end
+  hq: U64 = 0
+  if m.has_qk_norm
+    hq = 1
+  end
+  hlp.write_u64_le(hdr.ptr, 8, m.weights.quant_mode.to_i64.to_u64)
+  hlp.write_u64_le(hdr.ptr, 16, m.weights.layers.len.to_u64)
+  hlp.write_u64_le(hdr.ptr, 24, hq)
+  hlp.write_u64_le(hdr.ptr, 32, m.weights.weight_bytes.to_u64)
+  hlp.write_u64_le(hdr.ptr, 40, fp)
+  ok = result.is_ok(f.write_all(hdr)) and write_pad64(f, hdr, m.weights.embed_tokens.ptr.as_ptr[Void](), m.weights.embed_tokens.len * 4) and write_pad64(f, hdr, m.weights.out_norm.ptr.as_ptr[Void](), m.weights.out_norm.len * 4) and write_lin(f, hdr, m.weights.lm_head)
+  for li in 0..m.weights.layers.len
+    lw = m.weights.layers[li]
+    for sl in [lw.attn_norm, lw.ffn_norm, lw.bq, lw.bk, lw.bv, m.qk_norms[li].q_norm, m.qk_norms[li].k_norm]
+      ok = ok and write_pad64(f, hdr, sl.ptr.as_ptr[Void](), sl.len * 4)
+    end
+    for ls in [lw.wq, lw.wk, lw.wv, lw.wo, lw.w1, lw.w3, lw.w2]
+      ok = ok and write_lin(f, hdr, ls)
+    end
+    if !ok
+      break
+    end
+  end
+  _ = f.close()
+  if !ok or !fs.rename(tmp, cache_path)
+    _ = fs.remove(tmp)
+    return false
+  end
+  true
+end
+
+def map_span(reg: MmapRegion, off: Ptr[Usize]) -> Result[RawSpan, String]
+  p = off.*
+  if p + 64 > reg.len
+    return Result[RawSpan, String].err("hlmap truncated")
+  end
+  n = hlp.read_u64_le(reg.ptr, p).to_usize
+  p += 64
+  if p + n > reg.len
+    return Result[RawSpan, String].err("hlmap bounds error")
+  end
+  off.* = p + ((n + 63) & ~(63.to_usize))
+  ptr = reg.ptr.as_ptr[Void]()
+  if n > 0
+    ptr = (&reg.ptr[p]).as_ptr[Void]()
+  end
+  Result[RawSpan, String].ok(RawSpan { ptr: ptr, len: n })
+end
+
+def map_f32(reg: MmapRegion, off: Ptr[Usize]) -> Result[Slice[F32], String]
+  sp = map_span(reg, off)?
+  Result[Slice[F32], String].ok(bitcast[Slice[F32]](RawSpan { ptr: sp.ptr, len: sp.len / 4 }))
+end
+
+def map_lin(reg: MmapRegion, off: Ptr[Usize]) -> Result[hlm.LinearStorage, String]
+  p = off.*
+  if p + 64 > reg.len
+    return Result[hlm.LinearStorage, String].err("hlmap truncated")
+  end
+  rows = hlp.read_u64_le(reg.ptr, p).to_usize
+  cols = hlp.read_u64_le(reg.ptr, p + 8).to_usize
+  eff = bitcast[I64](hlp.read_u64_le(reg.ptr, p + 16)).to_i32
+  off.* = p + 64
+  f32_s = map_f32(reg, off)?
+  u8_s = bitcast[Slice[U8]](map_span(reg, off)?)
+  Result[hlm.LinearStorage, String].ok(hlm.LinearStorage.new(f32_s, u8_s, rows, cols, eff))
+end
+
+def parse_hlmap(reg: MmapRegion, meta: hlw.CheckpointMeta, tok: hltok.BpeTokenizer, quant_mode: I32, fp: U64, mdir: String) -> Result[InferModel, String]
+  if reg.len < 64 or String.from_bytes(reg.ptr, 8) != "HLMAP001" or bitcast[I64](hlp.read_u64_le(reg.ptr, 8)).to_i32 != quant_mode or hlp.read_u64_le(reg.ptr, 16).to_usize != meta.cfg.n_layers or hlp.read_u64_le(reg.ptr, 40) != fp
+    return Result[InferModel, String].err("stale hlmap")
+  end
+  has_qk = hlp.read_u64_le(reg.ptr, 24) != 0
+  wbytes = bitcast[I64](hlp.read_u64_le(reg.ptr, 32))
+  off: Usize = 64
+  embed = map_f32(reg, &off)?
+  out_norm = map_f32(reg, &off)?
+  lm_head = map_lin(reg, &off)?
+  layers = Array[hlm.TransformerLayerWeights].new()
+  qkn_tmp = Array[QkNormLayer].new()
+  for _li in 0..meta.cfg.n_layers
+    f7 = Array[Slice[F32]].new()
+    for _k in 0..7
+      f7.push(map_f32(reg, &off)?)
+    end
+    l7 = Array[hlm.LinearStorage].new()
+    for _k in 0..7
+      l7.push(map_lin(reg, &off)?)
+    end
+    lw = hlm.TransformerLayerWeights.new(f7[0], f7[1], l7[0], l7[1], l7[2], l7[3], l7[4], l7[5], l7[6])
+    if f7[2].len > 0 or f7[3].len > 0 or f7[4].len > 0
+      lw.set_qkv_bias(f7[2], f7[3], f7[4])
+    end
+    layers.push(lw)
+    qkn_tmp.push(QkNormLayer { q_norm: f7[5], k_norm: f7[6] })
+  end
+  qkn = Heap.alloc_slice[QkNormLayer](meta.cfg.n_layers)
+  for li in 0..meta.cfg.n_layers
+    qkn[li] = qkn_tmp[li]
+  end
+  Result[InferModel, String].ok(InferModel.new(hlw.TransformerWeights.new(meta, embed, layers, out_norm, lm_head, quant_mode, wbytes), tok, qkn, has_qk, reg, mdir))
+end
+
+def open_hlmap(cache_path: String, meta: hlw.CheckpointMeta, tok: hltok.BpeTokenizer, quant_mode: I32, fp: U64, mdir: String) -> Result[InferModel, String]
+  reg = mmap_readonly(cache_path)?
+  match parse_hlmap(reg, meta, tok, quant_mode, fp, mdir)
+  when .ok(m)
+    Result[InferModel, String].ok(m)
+  when .err(e)
+    mr = MmapRegion { ptr: reg.ptr, len: reg.len }
+    mr.close()
+    Result[InferModel, String].err(e)
+  end
+end
+
+def advance_token(m: InferModel, sess: hlsamp.TransformerSession, threads: I32, tok_id: Usize) -> Result[Bool, String]
+  if threads <= 1
+    if !forward_token_nogc(m.weights, m.qk_norms, tok_id, sess.pos, sess.k_cache.ptr, sess.v_cache.ptr, sess.logits.ptr)
+      return Result[Bool, String].err("KV cache limit reached")
+    end
+    sess.pos += 1
+    sess.history.push(tok_id)
+    return Result[Bool, String].ok(true)
+  elsif !m.has_qk_norm
+    return sess.step_token(tok_id)
+  end
+  cfg = m.weights.cfg()
+  if sess.pos >= cfg.max_seq
+    return Result[Bool, String].err("KV cache limit reached")
+  end
+  hd = cfg.head_dim()
+  q_dim = cfg.q_dim()
+  kv_dim = cfg.kv_dim()
+  eps = cfg.rms_norm_eps.to_f32
+  layer_kv = cfg.max_seq * kv_dim
+  qm = m.weights.quant_mode
+  hlm.embed_token_into(m.weights.embed_tokens, tok_id, cfg.dim, sess.x.ptr)
+  for l in 0..m.weights.layers.len
+    lw = m.weights.layers[l]
+    kp = &sess.k_cache.ptr[l * layer_kv + sess.pos * kv_dim]
+    vp = &sess.v_cache.ptr[l * layer_kv + sess.pos * kv_dim]
+    hlm.rmsnorm(sess.x.ptr, lw.attn_norm.ptr, sess.xb.ptr, cfg.dim, eps)
+    hlm.run_linear(sess.qpool, qm, lw.wq, sess.xb.ptr, sess.q_buf.ptr)
+    hlm.run_linear(sess.qpool, qm, lw.wk, sess.xb.ptr, kp)
+    hlm.run_linear(sess.qpool, qm, lw.wv, sess.xb.ptr, vp)
+    apply_attn_post(sess.q_buf.ptr, kp, vp, lw, m.qk_norms[l], cfg, hd, q_dim, kv_dim, sess.pos, eps)
+    hlm.gqa_attention_decode(sess.q_buf.ptr, &sess.k_cache.ptr[l * layer_kv], &sess.v_cache.ptr[l * layer_kv], sess.xb.ptr, cfg.n_heads, cfg.n_kv_heads, hd, sess.pos + 1, sess.scores.ptr)
+    hlm.run_linear(sess.qpool, qm, lw.wo, sess.xb.ptr, sess.xb2.ptr)
+    hlm.vec_add_inplace(sess.x.ptr, sess.xb2.ptr, cfg.dim)
+    hlm.rmsnorm(sess.x.ptr, lw.ffn_norm.ptr, sess.xb.ptr, cfg.dim, eps)
+    hlm.run_linear(sess.qpool, qm, lw.w1, sess.xb.ptr, sess.hb.ptr)
+    hlm.run_linear(sess.qpool, qm, lw.w3, sess.xb.ptr, sess.hb2.ptr)
+    hlm.swiglu_inplace(sess.hb.ptr, sess.hb2.ptr, cfg.hidden_dim)
+    hlm.run_linear(sess.qpool, qm, lw.w2, sess.hb.ptr, sess.xb2.ptr)
+    hlm.vec_add_inplace(sess.x.ptr, sess.xb2.ptr, cfg.dim)
+  end
+  hlm.rmsnorm(sess.x.ptr, m.weights.out_norm.ptr, sess.xb.ptr, cfg.dim, eps)
+  hlm.run_linear(sess.qpool, qm, m.weights.lm_head, sess.xb.ptr, sess.logits.ptr)
+  sess.pos += 1
+  sess.history.push(tok_id)
+  Result[Bool, String].ok(true)
+end
+
+def generate_stream(m: InferModel, sess: hlsamp.TransformerSession, threads: I32, prompt_ids: Array[Usize], max_new_tokens: Usize, sampler: hlsamp.SamplerConfig, on_piece: Fn(String) -> Bool) -> Result[hlsamp.GenerationResult, String]
+  if prompt_ids.len == 0 or prompt_ids.len > sess.remaining_ctx()
+    return Result[hlsamp.GenerationResult, String].err("invalid prompt length (#{prompt_ids.len})")
+  end
+  rng = hlsamp.RngState.new(sampler.seed)
+  t0 = time.monotonic_ns()
+  for pid in prompt_ids
+    _ = advance_token(m, sess, threads, pid)?
+  end
+  prefill_ms = (time.monotonic_ns() - t0).to_f64 / 1000000.0
+  gen_ids = Array[Usize].new()
+  sdec = hltok.StreamingDecoder.new(m.tokenizer, true)
+  hit_eos = false
+  t_dec0 = time.monotonic_ns()
+  for _step in 0..max_new_tokens
+    nxt = sess.sample_next(sampler, rng)
+    if sess.is_stop_token(nxt, m.tokenizer)
+      hit_eos = true
+      break
+    end
+    gen_ids.push(nxt)
+    piece = sdec.push_token(nxt)
+    if (piece.len > 0 and !on_piece(piece)) or sess.remaining_ctx() == 0
+      break
+    end
+    _ = advance_token(m, sess, threads, nxt)?
+  end
+  tail = sdec.flush()
+  if tail.len > 0
+    _ = on_piece(tail)
+  end
+  dec_ns = time.monotonic_ns() - t_dec0
+  tps = 0.0
+  if dec_ns > 0 and gen_ids.len > 0
+    tps = gen_ids.len.to_f64 / (dec_ns.to_f64 / 1000000000.0)
+  end
+  Result[hlsamp.GenerationResult, String].ok(hlsamp.GenerationResult.new(m.tokenizer.decode(gen_ids, true), gen_ids, prompt_ids.len, gen_ids.len, prefill_ms, dec_ns.to_f64 / 1000000.0, tps, hit_eos))
+end
+
+def build_chat_turn(m: InferModel, sys_prompt: String, user_prompt: String, first_turn: Bool, no_think: Bool) -> String
+  msg = user_prompt
+  if no_think and str.to_lower(m.weights.meta.arch_name) == "qwen3" and !str.contains(msg, "/no_think")
+    msg = "#{msg} /no_think"
+  end
+  if first_turn
+    return hlt.format_chat_prompt(m.weights.meta.arch_name, m.tokenizer, sys_prompt, msg)
+  end
+  hlt.format_chat_followup(m.tokenizer, msg)
+end
+
+# --- Streaming Hugging Face Hub Downloader & Model Loader ---
+
+def cache_models_dir() -> String
+  h = env.get("HLINFER_HOME")
+  if h != nil and h.len > 0
+    return path.join(h, "models")
+  end
+  xdg = env.get("XDG_CACHE_HOME")
+  if xdg != nil and xdg.len > 0
+    return path.join(path.join(xdg, "hlinfer"), "models")
+  end
+  path.join(path.join(path.join(env.home_dir() ?? ".", ".cache"), "hlinfer"), "models")
+end
+
+def repo_cache_slug(repo: String) -> String
+  str.join(str.split(repo, '/'), "--")
+end
+
+def stream_download_file(raw_url: String, dest_path: String, label: String, hf_token: String?) -> Result[I64, String]
+  cur_url = url.parse(raw_url)?
+  keep_auth = true
+  err_f = fs.stderr_file()
+  for _redir in 0..9
+    if cur_url.scheme != "https"
+      return Result[I64, String].err("refusing non-HTTPS URL")
+    end
+    conn = tls.connect(cur_url.host, cur_url.port, 30000)?
+    defer conn.close()
+    _ = conn.set_timeout_ms(120000)
+    auth = ""
+    if keep_auth and hf_token != nil and hf_token.len > 0
+      auth = "Authorization: Bearer #{hf_token}\r\n"
+    end
+    _ = conn.write_str("GET #{cur_url.request_target()} HTTP/1.1\r\nHost: #{cur_url.host_header()}\r\nUser-Agent: hlinfer/#{version}\r\nAccept-Encoding: identity\r\n#{auth}Connection: close\r\n\r\n")?
+
+    hdr = Array[U8].new()
+    buf = Heap.alloc_slice[U8](65536)
+    defer Heap.free_slice(buf)
+    bstart: I64 = -1
+    while bstart < 0
+      n = conn.read_bytes(buf)?
+      if n == 0 or hdr.len > 65536
+        break
+      end
+      for bi in 0..n
+        hdr.push(buf[bi])
+        hl = hdr.len
+        if bstart < 0 and hl >= 4 and hdr[hl - 4] == 13 and hdr[hl - 3] == 10 and hdr[hl - 2] == 13 and hdr[hl - 1] == 10
+          bstart = hl.to_i64
+        end
+      end
+    end
+    if bstart < 0
+      return Result[I64, String].err("incomplete HTTP response")
+    end
+    resp = http.parse_response(hdr.as_slice.slice(0, bstart.to_usize).to_string)?
+    if resp.status == 301 or resp.status == 302 or resp.status == 303 or resp.status == 307 or resp.status == 308
+      nxt = url.resolve_redirect(cur_url, resp.header("location") ?? "")?
+      keep_auth = keep_auth and nxt.host == cur_url.host
+      cur_url = nxt
+      next
+    end
+    if resp.status < 200 or resp.status >= 300
+      return Result[I64, String].err("HTTP #{resp.status} downloading #{label} (check repo or HF_TOKEN)")
+    end
+    if str.contains(str.to_lower(resp.header("transfer-encoding") ?? ""), "chunked")
+      hdrs = map.StrMap.new()
+      if keep_auth and hf_token != nil and hf_token.len > 0
+        hdrs.set("Authorization", "Bearer #{hf_token}")
+      end
+      full = http.request_url("GET", cur_url.to_string(), Array[U8].new().as_slice, "application/octet-stream", hdrs, 120000, 5, false)?
+      if !fs.write_bytes(dest_path, full.bytes())
+        return Result[I64, String].err("failed writing '#{dest_path}'")
+      end
+      return Result[I64, String].ok(full.bytes().len.to_i64)
+    end
+    part_path = "#{dest_path}.part"
+    out_f = fs.open_create(part_path)?
+    written: I64 = 0
+    expected = str.parse_i64(resp.header("content-length") ?? "") ?? -1
+    if bstart.to_usize < hdr.len
+      init_sl = hdr.as_slice.slice(bstart.to_usize, hdr.len)
+      _ = out_f.write_all(init_sl)?
+      written += init_sl.len.to_i64
+    end
+    last_log = time.monotonic_ns()
+    while expected < 0 or written < expected
+      n = conn.read_bytes(buf)?
+      if n == 0
+        break
+      end
+      _ = out_f.write_all(buf.slice(0, n))?
+      written += n.to_i64
+      now = time.monotonic_ns()
+      if now - last_log >= 120000000
+        last_log = now
+        pct = ""
+        if expected > 0
+          pct = " / #{fmt_f2(expected.to_f64 / 1048576.0)} MiB (#{(written * 100) / expected}%)"
+        end
+        _ = err_f.write_str("\r  pulling #{label}: #{fmt_f2(written.to_f64 / 1048576.0)} MiB#{pct}   ")
+      end
+    end
+    _ = out_f.close()
+    if (expected > 0 and written != expected) or !fs.rename(part_path, dest_path)
+      _ = fs.remove(part_path)
+      return Result[I64, String].err("truncated download for #{label}")
+    end
+    _ = err_f.write_str("\r  pulled  #{label}: #{fmt_f2(written.to_f64 / 1048576.0)} MiB                    \n")
+    return Result[I64, String].ok(written)
+  end
+  Result[I64, String].err("too many redirects")
+end
+
+def pull_model(spec: String, force: Bool = false) -> Result[String, String]
+  repo = resolve_hf_repo(spec)
+  sl = str.index_of(repo, "/")
+  if sl == nil or sl == 0 or sl + 1 >= repo.len
+    return Result[String, String].err("expected alias or 'owner/repo', got '#{spec}'")
+  end
+  dest_dir = path.join(cache_models_dir(), repo_cache_slug(repo))
+  if !fs.mkdir_all(dest_dir)
+    return Result[String, String].err("cannot create '#{dest_dir}'")
+  end
+  base = "#{env.get_or("HF_ENDPOINT", "https://huggingface.co")}/#{repo}/resolve/main"
+  tok = env.get("HF_TOKEN")
+  for mf in ["config.json", "tokenizer.json"]
+    mp = path.join(dest_dir, mf)
+    if force or !fs.exists(mp)
+      _ = stream_download_file("#{base}/#{mf}", mp, mf, tok)?
+    end
+  end
+  idx_path = path.join(dest_dir, "model.safetensors.index.json")
+  shards = Array[String].new()
+  if force
+    _ = fs.remove(idx_path)
+  end
+  if !fs.exists(idx_path)
+    match stream_download_file("#{base}/model.safetensors.index.json", idx_path, "index.json", tok)
+    when .ok(_)
+    when .err(e)
+      if !str.contains(e, "HTTP 404")
+        return Result[String, String].err(e)
+      end
+    end
+  end
+  if fs.exists(idx_path)
+    shards = hls.parse_index_json_shards(idx_path, dest_dir)?
+  else
+    shards.push(path.join(dest_dir, "model.safetensors"))
+  end
+  for sp in shards
+    if force or !fs.exists(sp)
+      _ = stream_download_file("#{base}/#{path.basename(sp)}", sp, path.basename(sp), tok)?
+    end
+  end
+  Result[String, String].ok(dest_dir)
+end
+
+def load_optional_qk_norms(model_path: String, n_layers: Usize, hd: Usize, empty_f: Slice[F32]) -> Result[Slice[QkNormLayer], String]
+  out = Heap.alloc_slice[QkNormLayer](n_layers)
+  for i in 0..n_layers
+    out[i] = QkNormLayer { q_norm: empty_f, k_norm: empty_f }
+  end
+  for sh in hls.resolve_safetensors_shards(model_path)?
+    f = fs.open_read(sh)?
+    defer f.close()
+    hr = hls.read_header_from_file_opts(f, true)?
+    Heap.free_slice(hr.hdr_buf)
+    sum = hr.summary
+    for te in sum.tensors
+      nm = hlw.strip_model_prefix(te.name)
+      if !str.starts_with(nm, "layers.")
+        next
+      end
+      rest = nm.slice(7, nm.len).to_string
+      dot = str.index_of(rest, ".")
+      if dot == nil or dot == 0
+        next
+      end
+      lidx = str.parse_u64(rest.slice(0, dot).to_string)
+      sub = rest.slice(dot + 1, rest.len).to_string
+      if lidx == nil or lidx.to_usize >= n_layers or (sub != "self_attn.q_norm.weight" and sub != "self_attn.k_norm.weight")
+        next
+      end
+      ten = hlw.read_tensor_f32(f, sum.data_offset, sum.file_bytes, te, hd)?
+      if sub == "self_attn.q_norm.weight"
+        out[lidx.to_usize].q_norm = ten
+      else
+        out[lidx.to_usize].k_norm = ten
+      end
+    end
+  end
+  Result[Slice[QkNormLayer], String].ok(out)
+end
+
+def load_model(spec_or_path: String, quant_mode: I32 = quant_q4k_rep, threads: I32 = 0, max_ctx: Usize = 0, auto_pull: Bool = true, use_cache: Bool = true) -> Result[InferModel, String]
+  nw = threads
+  if nw <= 0
+    nw = default_threads()
+  end
+  target = spec_or_path
+  if !fs.exists(target)
+    cand = path.join(cache_models_dir(), repo_cache_slug(resolve_hf_repo(spec_or_path)))
+    if fs.exists(path.join(cand, "config.json"))
+      target = cand
+    elsif auto_pull
+      eputs("Model '#{spec_or_path}' not cached; pulling from Hugging Face...")
+      target = pull_model(spec_or_path, false)?
+    else
+      return Result[InferModel, String].err("model '#{spec_or_path}' not found locally")
+    end
+  end
+  mdir = target
+  if !fs.is_dir(target)
+    mdir = path.dirname(target)
+  end
+  tok = hlt.load_tokenizer_json(path.join(mdir, "tokenizer.json"))?
+  meta = hlt.load_config_json(path.join(mdir, "config.json"), max_ctx)?
+  fp = shard_fingerprint(target)
+  qmap_path = path.join(mdir, "model.#{str.to_lower(quant_mode_name(quant_mode))}.hlmap")
+  if use_cache and fs.exists(qmap_path)
+    match open_hlmap(qmap_path, meta, tok, quant_mode, fp, mdir)
+    when .ok(cached_m)
+      return Result[InferModel, String].ok(cached_m)
+    when .err(_)
+    end
+  end
+  w = hlt.load_transformer_weights(target, quant_mode, nw, max_ctx)?
+  empty_f = bitcast[Slice[F32]](RawSpan { ptr: w.out_norm.ptr.as_ptr[Void](), len: 0 })
+  match load_optional_qk_norms(target, w.layers.len, w.cfg().head_dim(), empty_f)
+  when .err(e)
+    w.free_mem()
+    return Result[InferModel, String].err(e)
+  when .ok(qkn)
+    has_qk = false
+    for q in qkn
+      if q.q_norm.len > 0 or q.k_norm.len > 0
+        has_qk = true
+        break
+      end
+    end
+    m = InferModel.new(w, tok, qkn, has_qk, nil, mdir)
+    if use_cache and fp > 0
+      _ = save_hlmap(qmap_path, m, fp)
+    end
+    return Result[InferModel, String].ok(m)
+  end
+end
+
+# --- CLI & Streaming ANSI TUI ---
+
+def run_interactive_tui(m: InferModel, sys_prompt: String, threads: I32, max_tokens: Usize, sampler: hlsamp.SamplerConfig, no_think_init: Bool, no_color: Bool) -> I32
+  c_b = ansi(no_color, "1")
+  c_c = ansi(no_color, "36")
+  c_d = ansi(no_color, "2")
+  c_r = ansi(no_color, "0")
+  cfg = m.weights.cfg()
+  mib = m.weights.weight_bytes.to_f64 / 1048576.0
+  puts("#{c_b}#{c_c}hlinfer #{version}#{c_r} · #{c_b}#{m.weights.meta.arch_name}#{c_r} (#{cfg.n_layers}L · dim #{cfg.dim} · #{quant_mode_name(m.weights.quant_mode)} · #{fmt_f2(mib)} MiB · #{threads}T · ctx #{cfg.max_seq})\n#{c_d}Commands: /reset · /think · /quit#{c_r}")
+  sess = hlt.new_transformer_session(m.weights, threads)
+  defer sess.free_mem()
+  reader = io.BufReader.new(fs.stdin_file())
+  defer reader.close()
+  out_f = fs.stdout_file()
+  first_turn = true
+  no_think = no_think_init
+  while true
+    _ = out_f.write_str("\n#{c_b}#{c_c}>#{c_r} ")
+    line_opt = match reader.read_line()
+    when .err(_)
+      break
+    when .ok(v)
+      v
+    end
+    if line_opt == nil
+      puts("")
+      break
+    end
+    line = str.trim(line_opt)
+    if line.len == 0
+      next
+    elsif line == "/quit" or line == "/exit"
+      break
+    elsif line == "/reset"
+      sess.reset()
+      first_turn = true
+      puts("#{c_d}[context cleared]#{c_r}")
+      next
+    elsif line == "/think"
+      no_think = !no_think
+      puts("#{c_d}[qwen3 thinking: #{!no_think}]#{c_r}")
+      next
+    end
+    ids = m.tokenizer.encode(build_chat_turn(m, sys_prompt, line, first_turn, no_think), false)
+    _ = out_f.write_str("\n")
+    gres = generate_stream(m, sess, threads, ids, max_tokens, sampler, fn(piece: String) -> Bool do
+      _ = out_f.write_str(piece)
+      true
+    end)
+    _ = out_f.write_str("\n")
+    match gres
+    when .err(e)
+      eputs("[error: #{e}]")
+    when .ok(rep)
+      first_turn = false
+      puts("#{c_d}[#{rep.generated_tokens} tok · #{fmt_f2(rep.tok_per_sec)} tok/s · prefill #{fmt_f2(rep.prefill_ms)} ms · ctx #{sess.pos}/#{cfg.max_seq}]#{c_r}")
+    end
+  end
+  0
+end
+
+def opt2(ap: args.ArgParser, k1: String, k2: String, d: String) -> String
+  ap.get_opt(k1) ?? ap.get_opt(k2) ?? d
+end
+
+def cli_run(cmd: String, start_idx: Usize, ap: args.ArgParser) -> Result[I32, String]
+  threads = (str.parse_i64(opt2(ap, "threads", "T", "")) ?? default_threads().to_i64).to_i32
+  if cmd == "bench"
+    rep = hlt.run_transformer_eval_suite(hlm.TransformerConfig.new(512, 1536, 8, 8, 4, 256, 4096), 8, 32, threads)
+    puts("8L GQA Bench (#{threads}T): FP32 #{fmt_f2(rep.f32_report.tok_per_sec)} | Q8_K #{fmt_f2(rep.q8kr_report.tok_per_sec)} | Q4_K #{fmt_f2(rep.q4kr_report.tok_per_sec)} tok/s")
+    return Result[I32, String].ok(0)
+  end
+  if ap.positionals.len == 0
+    return Result[I32, String].err("usage: hlinfer [chat|run|pull] <model|dir> [prompt] [options]")
+  end
+  spec = ap.positionals[0]
+  if cmd == "pull"
+    dir = pull_model(spec, ap.has_flag("force"))?
+    puts("Ready: #{dir}")
+    return Result[I32, String].ok(0)
+  end
+  qmode = parse_quant_mode(opt2(ap, "quant", "q", "q4"))?
+  max_tokens = (str.parse_u64(opt2(ap, "max-tokens", "n", "512")) ?? 512).to_usize
+  max_ctx = (str.parse_u64(opt2(ap, "ctx", "c", "4096")) ?? 4096).to_usize
+  m = load_model(spec, qmode, threads, max_ctx, true, true)?
+  defer m.free_mem()
+  sampler = hlt.new_sampler_config(c_strtod(opt2(ap, "temp", "t", "0.6").cstr, nil), (str.parse_u64(ap.get_opt_or("top-k", "40")) ?? 40).to_usize, c_strtod(ap.get_opt_or("top-p", "0.9").cstr, nil), 0.0, 1.05, 64, str.parse_u64(ap.get_opt_or("seed", "0")) ?? 0)
+  sys_p = opt2(ap, "system", "s", "You are a concise, accurate coding assistant.")
+  no_think = ap.has_flag("no-think")
+  if (cmd == "chat" or start_idx == 1) and ap.positionals.len < 2
+    return Result[I32, String].ok(run_interactive_tui(m, sys_p, threads, max_tokens, sampler, no_think, ap.has_flag("no-color") or (env.get("NO_COLOR") != nil)))
+  end
+  prm = Array[String].new()
+  for pi in 1..ap.positionals.len
+    prm.push(ap.positionals[pi])
+  end
+  sess = hlt.new_transformer_session(m.weights, threads)
+  defer sess.free_mem()
+  ids = m.tokenizer.encode(build_chat_turn(m, sys_p, str.join(prm, " "), true, no_think), false)
+  out_f = fs.stdout_file()
+  rep = generate_stream(m, sess, threads, ids, max_tokens, sampler, fn(piece: String) -> Bool do
+    _ = out_f.write_str(piece)
+    true
+  end)?
+  eputs("\n[#{rep.generated_tokens} tok · #{fmt_f2(rep.tok_per_sec)} tok/s · prefill #{fmt_f2(rep.prefill_ms)} ms]")
+  Result[I32, String].ok(0)
+end
+
+def cli_main(argv: Array[String]) -> I32
+  if argv.len < 2 or argv[1] == "-h" or argv[1] == "--help" or argv[1] == "help"
+    puts("hlinfer #{version} — Local LLM runner & HF safetensors engine in H\nUsage: hlinfer <chat|run|pull|list|rm|bench> [model|dir] [prompt] [-q q4|q8|f32] [-n N] [-c N] [-t F] [-T N] [--no-think]")
+    return 0
+  end
+  cmd = argv[1]
+  if cmd == "-V" or cmd == "--version" or cmd == "version"
+    puts("hlinfer #{version}")
+    return 0
+  elsif cmd == "list" or cmd == "aliases"
+    cdir = cache_models_dir()
+    puts("Cached (#{cdir}):")
+    if fs.exists(cdir)
+      match fs.list_names(cdir)
+      when .ok(names)
+        for nm in names
+          puts("  * #{nm}")
+        end
+      when .err(_)
+      end
+    end
+    puts("Aliases:")
+    for al in builtin_aliases()
+      puts("  #{al.alias} -> #{al.repo}")
+    end
+    return 0
+  elsif cmd == "rm"
+    dir = ""
+    if argv.len >= 3
+      dir = path.join(cache_models_dir(), repo_cache_slug(resolve_hf_repo(argv[2])))
+    end
+    if dir.len == 0 or !fs.exists(dir) or !fs.remove_all(dir)
+      eputs("hlinfer: usage: rm <alias|owner/repo>")
+      return 1
+    end
+    puts("Removed #{dir}")
+    return 0
+  end
+  start_idx: Usize = 2
+  if cmd != "chat" and cmd != "run" and cmd != "pull" and cmd != "bench"
+    start_idx = 1
+  end
+  ap = args.ArgParser.new()
+  ap.set_strict(true)
+  for fl in ["no-think", "no-color", "force"]
+    ap.register_flag(fl)
+  end
+  for op in ["q", "quant", "n", "max-tokens", "c", "ctx", "t", "temp", "T", "threads", "s", "system", "top-p", "top-k", "seed"]
+    ap.register_opt(op)
+  end
+  ap.parse(argv, start_idx)
+  unk = ap.first_unknown()
+  if unk != nil
+    eputs("hlinfer: unknown option '#{unk}'")
+    return 1
+  end
+  match cli_run(cmd, start_idx, ap)
+  when .ok(rc)
+    rc
+  when .err(e)
+    eputs("hlinfer: #{e}")
+    1
+  end
+end
+
+def main() -> I32
+  cli_main(env.args())
+end
