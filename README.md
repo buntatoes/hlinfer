@@ -1,9 +1,11 @@
 # hlinfer
 
-**NOTE** This has not been tested on any other PC besides mine. Results may vary
 A standalone local LLM runner and Hugging Face inference engine written in a single readable **H** source file (`src/hlinfer.hln`), powered by [`hltensor`](https://github.com/buntatoes/hllibs/tree/main/hltensor).
 
 Pull `.safetensors` models directly from Hugging Face, quantize weights to `Q4_K`, `Q8_K`, `Q4_0`, `Q8_0`, or `FP32` on CPU, and stream responses in a terminal UI or one-shot CLI without Python, PyTorch, CUDA, or C++.
+
+> [!WARNING]
+> This has not been tested on any other PC besides the author's (Linux `x86_64`). Results and compatibility may vary across hardware and operating systems.
 
 ## Install
 
@@ -89,6 +91,12 @@ Private or gated Hugging Face repositories read `HF_TOKEN` from the environment 
 - **Architecture support:** LLaMA, Qwen2.5, Qwen3 (including per-head `q_norm` and `k_norm`), and SmolLM2 decoder topologies using GQA, RMSNorm, SwiGLU, split-half NeoX or interleaved RoPE, and optional QKV biases via `hltensor`.
 - **CPU execution:** Runs quantized matrix kernels on CPU via `hltensor` (`Q4_K`, `Q8_K`, `Q4_0`, `Q8_0`, `FP32`); GPU backends are not included.
 
+## Contributing
+
+Contributions, bug fixes, and test reports on different hardware and operating systems are welcome. Run `make build` and `make test` before opening a pull request, and keep changes scoped to the task without local paths or machine-specific details.
+
+All contributions are subject to the [Contributor License Agreement (CLA)](CLA.md). By opening a pull request or submitting a patch, you agree to the terms in [CLA.md](CLA.md) (see [CONTRIBUTING.md](CONTRIBUTING.md) for details).
+
 ## License
 
-MIT License (`Copyright (c) 2026 buntatoes`). See [LICENSE](LICENSE).
+MIT License (`Copyright (c) 2026 buntatoes`). See [LICENSE](LICENSE) and [CLA.md](CLA.md).
