@@ -5,7 +5,7 @@ A standalone local LLM runner and Hugging Face inference engine written in a sin
 Pull `.safetensors` models directly from Hugging Face, quantize weights to `Q4_K`, `Q8_K`, `Q4_0`, `Q8_0`, or `FP32` on CPU, and stream responses in a terminal UI or one-shot CLI without Python, PyTorch, CUDA, or C++.
 
 > [!WARNING]
-> This has not been tested on any other PC besides the author's (Linux `x86_64`). Results and compatibility may vary across hardware and operating systems.
+> Linux only (`x86_64`). This has only been built and tested on the author's Linux PC; results and compatibility on other hardware or systems may vary.
 
 ## Install
 
