@@ -1,5 +1,6 @@
 # hlinfer
 
+[!NOTE] This has not been tested on any other PC besides mine. Results may vary
 A standalone local LLM runner and Hugging Face inference engine written in a single readable **H** source file (`src/hlinfer.hln`), powered by [`hltensor`](https://github.com/buntatoes/hllibs/tree/main/hltensor).
 
 Pull `.safetensors` models directly from Hugging Face, quantize weights to `Q4_K`, `Q8_K`, `Q4_0`, `Q8_0`, or `FP32` on CPU, and stream responses in a terminal UI or one-shot CLI without Python, PyTorch, CUDA, or C++.
