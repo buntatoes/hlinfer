@@ -7,6 +7,9 @@ Pull `.safetensors` models directly from Hugging Face, quantize weights to `Q4_K
 > [!WARNING]
 > Linux only (`x86_64`). This has only been built and tested on my Linux PC; results and compatibility on other hardware or systems may vary.
 
+> [!NOTE]
+> **Developer's Note:** AI was used throughout this project for coding/development.
+
 ## Install
 
 Requires the [H toolchain](https://github.com/buntatoes/h-lang) (`hlc` and `hlpkg`).
