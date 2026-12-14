@@ -11,7 +11,7 @@ By submitting a Contribution to the Project, You accept and agree to the followi
 
 ## 2. Grant of Copyright License
 
-Subject to the terms of this Agreement, You grant to the Maintainer and to recipients of software distributed by the Maintainer a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable copyright license to reproduce, prepare derivative works of, publicly display, publicly perform, sublicense, and distribute Your Contributions and such derivative works, under the Project's current license ([MIT License](LICENSE)) or any other license selected by the Maintainer for the Project.
+Subject to the terms of this Agreement, You grant to the Maintainer and to recipients of software distributed by the Maintainer a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable copyright license to reproduce, prepare derivative works of, publicly display, publicly perform, sublicense, and distribute Your Contributions and such derivative works, under the Project's current license ([BSD 3-Clause License](LICENSE)) or any other license selected by the Maintainer for the Project.
 
 ## 3. Grant of Patent License
 

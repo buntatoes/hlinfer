@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+- Changed project license from MIT to BSD-3-Clause ([LICENSE](LICENSE)).
+
 ## 0.1.0
 
 ### Added

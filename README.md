@@ -102,4 +102,4 @@ All contributions are subject to the [Contributor License Agreement (CLA)](CLA.m
 
 ## License
 
-MIT License (`Copyright (c) 2026 buntatoes`). See [LICENSE](LICENSE) and [CLA.md](CLA.md).
+BSD 3-Clause License (`Copyright (c) 2026 buntatoes`). See [LICENSE](LICENSE) and [CLA.md](CLA.md).
