@@ -1,6 +1,6 @@
 # hlinfer
 
-[![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-blue.svg)](LICENSE)
+[![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-green.svg)](LICENSE)
 
 Standalone local LLM runner and Hugging Face inference CLI written in **H** (`src/hlinfer.hln`), built on [`hltensor`](https://github.com/hlangdev/hllibs/tree/main/hltensor).
 
