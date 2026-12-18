@@ -11,9 +11,9 @@ make build
 make test
 ```
 
-## Contributor License Agreement (CLA)
+## License
 
-All contributions to **hlinfer** (`buntatoes/hlinfer`) are governed by the [Contributor License Agreement (CLA)](CLA.md). Before a pull request can be merged, confirm in the pull request checklist that you have read and agree to [CLA.md](CLA.md) (and state your organization name if contributing on behalf of an employer).
+All contributions to **hlinfer** (`buntatoes/hlinfer`) are submitted under the [BSD 3-Clause License](LICENSE).
 
 ## Pull Requests
 

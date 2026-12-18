@@ -98,10 +98,8 @@ Private or gated Hugging Face repositories read `HF_TOKEN` from the environment 
 
 ## Contributing
 
-Contributions, bug fixes, and test reports on different hardware and operating systems are welcome. Run `make build` and `make test` before opening a pull request, and keep changes scoped to the task without local paths or machine-specific details.
-
-All contributions are subject to the [Contributor License Agreement (CLA)](CLA.md). By opening a pull request or submitting a patch, you agree to the terms in [CLA.md](CLA.md) (see [CONTRIBUTING.md](CONTRIBUTING.md) for details).
+Contributions, bug fixes, and test reports on different hardware and operating systems are welcome. Run `make build` and `make test` before opening a pull request, and keep changes scoped to the task without local paths or machine-specific details. See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 
 ## License
 
-BSD 3-Clause License (`Copyright (c) 2026 buntatoes`). See [LICENSE](LICENSE) and [CLA.md](CLA.md).
+BSD 3-Clause License (`Copyright (c) 2026 buntatoes`). See [LICENSE](LICENSE).
