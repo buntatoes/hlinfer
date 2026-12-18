@@ -2,7 +2,7 @@
 set -eu
 
 PREFIX="${PREFIX:-$HOME/.local}"
-REPO_URL="${HLINFER_REPO:-https://github.com/buntatoes/hlinfer.git}"
+REPO_URL="${HLINFER_REPO:-https://github.com/hlangdev/hlinfer.git}"
 HLC_FLAGS="${HLC_FLAGS:-}"
 
 for arg in "$@"; do
@@ -19,7 +19,7 @@ done
 
 if ! command -v hlc >/dev/null 2>&1; then
   echo "hlinfer: 'hlc' was not found in PATH." >&2
-  echo "Install the H toolchain first: https://github.com/buntatoes/h-lang" >&2
+  echo "Install the H toolchain first: https://github.com/hlangdev/h-lang" >&2
   exit 1
 fi
 

@@ -4,7 +4,7 @@ Contributions, bug fixes, and test reports from other hardware and operating sys
 
 ## Build & Test
 
-Requires the [H toolchain](https://github.com/buntatoes/h-lang) (`hlc` and `hlpkg`):
+Requires the [H toolchain](https://github.com/hlangdev/h-lang) (`hlc` and `hlpkg`):
 
 ```sh
 make build
@@ -13,7 +13,7 @@ make test
 
 ## License
 
-All contributions to **hlinfer** (`buntatoes/hlinfer`) are submitted under the [BSD 3-Clause License](LICENSE).
+All contributions to **hlinfer** (`hlangdev/hlinfer`) are submitted under the [BSD 3-Clause License](LICENSE).
 
 ## Pull Requests
 

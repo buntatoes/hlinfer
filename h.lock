@@ -3,6 +3,6 @@ version = 1
 
 [[package]]
 name = "hltensor"
-url = "https://github.com/buntatoes/hllibs/archive/refs/tags/v0.2.0.tar.gz"
+url = "https://github.com/hlangdev/hllibs/archive/refs/tags/v0.2.0.tar.gz"
 sha256 = "f1f36da9baa6f312fae32f03d0b1b53aaef03a5c841b3fa17d97401614b98f56"
 subdir = "hltensor"
